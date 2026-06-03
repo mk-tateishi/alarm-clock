@@ -74,6 +74,7 @@
     font-weight: 600;
   }
   .btn-add:hover { background: var(--accent-dark); }
+  .btn-add:disabled { opacity: 0.5; cursor: wait; }
   .label-input {
     width: 100%;
     margin-top: 10px;
@@ -119,6 +120,13 @@
   }
   .btn-delete:hover { color: var(--danger); }
   .empty { text-align: center; color: var(--sub); padding: 18px 0; font-size: 0.95rem; }
+  .sync-status {
+    font-size: 0.8rem;
+    color: var(--sub);
+    text-align: center;
+    margin-bottom: 16px;
+  }
+  .sync-status.error { color: var(--danger); }
   /* 鳴動中オーバーレイ */
   .overlay {
     position: fixed; inset: 0;
@@ -175,7 +183,9 @@
     <ul class="alarm-list" id="alarmList"></ul>
   </div>
 
-  <p class="note">※ アラームはこのページを開いている間だけ鳴ります。タブを閉じないでください。<br>設定は自動で保存されます。</p>
+  <div class="sync-status" id="syncStatus">☁ 接続中...</div>
+
+  <p class="note">※ アラームはこのページを開いている間だけ鳴ります。タブを閉じないでください。<br>設定はクラウド (Convex) に自動保存されます。</p>
 
   <div class="overlay" id="overlay">
     <div class="ring-card">
@@ -191,23 +201,101 @@
 
 <script>
 (() => {
-  const STORAGE_KEY = "alarm-clock-alarms";
-  /** @type {{id:number, time:string, label:string, enabled:boolean, snoozeUntil:string|null}[]} */
+  // ---- Convex 接続設定 ----
+  const CONVEX_URL = "https://insightful-jellyfish-980.convex.cloud";
+  const DEVICE_KEY = "alarm-clock-device-id";
+  const LEGACY_KEY = "alarm-clock-alarms"; // 旧 localStorage 保存(移行用)
+
+  // 端末識別子(初回アクセス時に生成して localStorage に保持)
+  let deviceId = localStorage.getItem(DEVICE_KEY);
+  if (!deviceId) {
+    deviceId = crypto.randomUUID();
+    localStorage.setItem(DEVICE_KEY, deviceId);
+  }
+
+  /** @type {{id:string, time:string, label:string, enabled:boolean, snoozeUntil:string|null}[]} */
   let alarms = [];
   let ringing = null;        // 鳴動中のアラーム
   let lastCheckedMinute = ""; // 同じ分に二重発火しないように
   let audioCtx = null;
   let beepTimer = null;
   const originalTitle = document.title;
+  const syncStatus = document.getElementById("syncStatus");
 
-  // ---- 永続化 ----
-  function load() {
-    try { alarms = JSON.parse(localStorage.getItem(STORAGE_KEY)) || []; }
-    catch { alarms = []; }
+  // ---- Convex HTTP API ----
+  async function convexCall(kind, path, args) {
+    const res = await fetch(`${CONVEX_URL}/api/${kind}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path, args, format: "json" }),
+    });
+    const data = await res.json();
+    if (data.status !== "success") {
+      throw new Error(data.errorMessage || "Convex error");
+    }
+    return data.value;
   }
-  function save() {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(alarms));
+  const convexQuery = (path, args) => convexCall("query", path, args);
+  const convexMutation = (path, args) => convexCall("mutation", path, args);
+
+  function setSync(ok, message) {
+    syncStatus.textContent = message;
+    syncStatus.classList.toggle("error", !ok);
   }
+
+  async function loadAlarms() {
+    const rows = await convexQuery("alarms:list", { deviceId });
+    alarms = rows.map(r => ({
+      id: r._id,
+      time: r.time,
+      label: r.label,
+      enabled: r.enabled,
+      snoozeUntil: r.snoozeUntil,
+    }));
+  }
+
+  // 旧 localStorage データがあればクラウドに移行
+  async function migrateLegacy() {
+    let legacy;
+    try { legacy = JSON.parse(localStorage.getItem(LEGACY_KEY)); } catch { return; }
+    if (!Array.isArray(legacy) || legacy.length === 0) return;
+    if (alarms.length > 0) { localStorage.removeItem(LEGACY_KEY); return; }
+    for (const a of legacy) {
+      if (a && typeof a.time === "string") {
+        await convexMutation("alarms:add", {
+          deviceId,
+          time: a.time,
+          label: typeof a.label === "string" ? a.label : "",
+        });
+      }
+    }
+    localStorage.removeItem(LEGACY_KEY);
+    await loadAlarms();
+  }
+
+  async function init() {
+    try {
+      await loadAlarms();
+      await migrateLegacy();
+      setSync(true, "☁ クラウド保存: 接続済み");
+    } catch (e) {
+      setSync(false, "⚠ クラウドに接続できません(再試行します)");
+      setTimeout(init, 5000);
+    }
+    render();
+  }
+
+  // 30秒ごとにサーバーと同期(別端末での変更を反映)
+  setInterval(async () => {
+    if (ringing) return;
+    try {
+      await loadAlarms();
+      setSync(true, "☁ クラウド保存: 接続済み");
+      render();
+    } catch {
+      setSync(false, "⚠ クラウドに接続できません");
+    }
+  }, 30000);
 
   // ---- 時計表示 ----
   function tick() {
@@ -242,7 +330,7 @@
   function startRinging(alarm) {
     ringing = alarm;
     alarm.snoozeUntil = null;
-    save();
+    convexMutation("alarms:update", { id: alarm.id, snoozeUntil: null }).catch(() => {});
     document.getElementById("ringTime").textContent = alarm.time;
     document.getElementById("ringLabel").textContent = alarm.label || "アラーム";
     document.getElementById("overlay").classList.add("show");
@@ -267,7 +355,7 @@
     const t = new Date(Date.now() + 5 * 60 * 1000);
     const pad = n => String(n).padStart(2, "0");
     a.snoozeUntil = `${pad(t.getHours())}:${pad(t.getMinutes())}`;
-    save();
+    convexMutation("alarms:update", { id: a.id, snoozeUntil: a.snoozeUntil }).catch(() => {});
     stopRinging();
     render();
   }
@@ -333,7 +421,11 @@
       cb.addEventListener("change", () => {
         a.enabled = cb.checked;
         if (!cb.checked) a.snoozeUntil = null;
-        save();
+        convexMutation("alarms:update", {
+          id: a.id,
+          enabled: a.enabled,
+          snoozeUntil: a.snoozeUntil,
+        }).catch(() => setSync(false, "⚠ 保存に失敗しました"));
         render();
       });
       const slider = document.createElement("span");
@@ -346,7 +438,7 @@
       del.title = "削除";
       del.addEventListener("click", () => {
         alarms = alarms.filter(x => x.id !== a.id);
-        save();
+        convexMutation("alarms:remove", { id: a.id }).catch(() => setSync(false, "⚠ 保存に失敗しました"));
         render();
       });
 
@@ -356,9 +448,10 @@
   }
 
   // ---- 追加 ----
-  function addAlarm() {
+  async function addAlarm() {
     const timeInput = document.getElementById("timeInput");
     const labelInput = document.getElementById("labelInput");
+    const addBtn = document.getElementById("addBtn");
     if (!timeInput.value) {
       timeInput.focus();
       return;
@@ -367,17 +460,29 @@
     if ("Notification" in window && Notification.permission === "default") {
       Notification.requestPermission();
     }
-    alarms.push({
-      id: Date.now(),
-      time: timeInput.value,
-      label: labelInput.value.trim(),
-      enabled: true,
-      snoozeUntil: null,
-    });
-    save();
-    render();
-    timeInput.value = "";
-    labelInput.value = "";
+    addBtn.disabled = true;
+    try {
+      const id = await convexMutation("alarms:add", {
+        deviceId,
+        time: timeInput.value,
+        label: labelInput.value.trim(),
+      });
+      alarms.push({
+        id,
+        time: timeInput.value,
+        label: labelInput.value.trim(),
+        enabled: true,
+        snoozeUntil: null,
+      });
+      setSync(true, "☁ クラウド保存: 接続済み");
+      render();
+      timeInput.value = "";
+      labelInput.value = "";
+    } catch {
+      setSync(false, "⚠ 保存に失敗しました。通信環境を確認してください");
+    } finally {
+      addBtn.disabled = false;
+    }
   }
 
   document.getElementById("addBtn").addEventListener("click", addAlarm);
@@ -387,8 +492,7 @@
   document.getElementById("stopBtn").addEventListener("click", stopRinging);
   document.getElementById("snoozeBtn").addEventListener("click", snooze);
 
-  load();
-  render();
+  init();
   tick();
   setInterval(tick, 250);
 })();
